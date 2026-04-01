@@ -28,13 +28,13 @@ Usage:
 
 import sys
 import os
-from typing import Literal
+from typing import Annotated, Literal, TypedDict
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langgraph.graph import StateGraph, MessagesState, START, END
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
 from langgraph.prebuilt import create_react_agent
 
 from utils.llm import get_llm
@@ -42,13 +42,29 @@ from utils.tools import build_tool_list, calculator, get_current_datetime
 
 
 # ---------------------------------------------------------------------------
+# Custom state
+# ---------------------------------------------------------------------------
+
+class SupervisorState(TypedDict):
+    """
+    State for the supervisor graph.
+
+    Uses a custom TypedDict instead of MessagesState so we can store the
+    supervisor's routing decision (`next_worker`) alongside the messages.
+
+    The `add_messages` reducer appends new messages rather than overwriting,
+    which is the correct behaviour for a conversation-style graph.
+    """
+    messages: Annotated[list, add_messages]
+    next_worker: str  # set by supervisor_node, read by route_after_supervisor
+
+
+# ---------------------------------------------------------------------------
 # Sub-agent definitions
 # ---------------------------------------------------------------------------
 
 def make_researcher_agent():
-    """
-    Researcher: gathers information using web search and retrieval tools.
-    """
+    """Researcher: gathers information using web search and retrieval tools."""
     tools = build_tool_list(include_search=True)
     return create_react_agent(
         model=get_llm(),
@@ -62,9 +78,7 @@ def make_researcher_agent():
 
 
 def make_analyst_agent():
-    """
-    Analyst: interprets data, runs calculations, identifies patterns.
-    """
+    """Analyst: interprets data, runs calculations, identifies patterns."""
     tools = [calculator, get_current_datetime]
     return create_react_agent(
         model=get_llm(),
@@ -78,9 +92,7 @@ def make_analyst_agent():
 
 
 def make_writer_agent():
-    """
-    Writer: takes research/analysis and produces clean, readable output.
-    """
+    """Writer: takes research/analysis and produces clean, readable output."""
     return create_react_agent(
         model=get_llm(),
         tools=[],  # writer doesn't need tools — just synthesizes
@@ -96,7 +108,6 @@ def make_writer_agent():
 # Supervisor logic
 # ---------------------------------------------------------------------------
 
-# The supervisor chooses from these workers, or ends the task
 WORKERS = ["researcher", "analyst", "writer"]
 FINISH = "FINISH"
 
@@ -112,9 +123,10 @@ Respond with ONLY one of: {", ".join(WORKERS + [FINISH])}
 """
 
 
-def supervisor_node(state: MessagesState) -> dict:
+def supervisor_node(state: SupervisorState) -> dict:
     """
     Supervisor decides which worker to route to next, or ends the conversation.
+    Stores the decision in `next_worker` — a proper field on SupervisorState.
     """
     llm = get_llm(temperature=0.0)
 
@@ -133,16 +145,17 @@ def supervisor_node(state: MessagesState) -> dict:
 
     print(f"\n[Supervisor] → routing to: {next_worker}")
 
-    # We store the routing decision as a special marker in state
-    # (not shown to user; used only for graph routing)
-    return {"messages": state["messages"], "__next__": next_worker}
+    # Only update next_worker — don't re-emit the full message list
+    return {"next_worker": next_worker}
 
 
-def route_after_supervisor(state: MessagesState) -> Literal["researcher", "analyst", "writer", "__end__"]:
+def route_after_supervisor(
+    state: SupervisorState,
+) -> Literal["researcher", "analyst", "writer", "__end__"]:
     """
-    Edge function: reads supervisor's routing decision and returns the next node name.
+    Conditional edge: reads next_worker from state and returns the node name.
     """
-    next_worker = state.get("__next__", FINISH)
+    next_worker = state.get("next_worker", FINISH)
     if next_worker == FINISH:
         return END
     return next_worker
@@ -153,9 +166,10 @@ def make_worker_node(agent, name: str):
     Wrap a sub-agent so it can be used as a LangGraph node.
     The sub-agent receives the full message history and appends its response.
     """
-    def worker_node(state: MessagesState) -> dict:
+    def worker_node(state: SupervisorState) -> dict:
         print(f"\n[{name.capitalize()}] Working...")
-        result = agent.invoke(state)
+        # Pass only the messages field — that's all sub-agents need
+        result = agent.invoke({"messages": state["messages"]})
         # Tag the last message with the worker's name for traceability
         last_msg = result["messages"][-1]
         last_msg.name = name
@@ -170,19 +184,14 @@ def make_worker_node(agent, name: str):
 # ---------------------------------------------------------------------------
 
 def build_supervisor_graph():
-    """
-    Assemble the supervisor + worker nodes into a LangGraph StateGraph.
-    """
+    """Assemble the supervisor + worker nodes into a LangGraph StateGraph."""
     researcher = make_researcher_agent()
     analyst = make_analyst_agent()
     writer = make_writer_agent()
 
-    builder = StateGraph(MessagesState)
+    builder = StateGraph(SupervisorState)
 
-    # Add supervisor node
     builder.add_node("supervisor", supervisor_node)
-
-    # Add worker nodes
     builder.add_node("researcher", make_worker_node(researcher, "researcher"))
     builder.add_node("analyst", make_worker_node(analyst, "analyst"))
     builder.add_node("writer", make_worker_node(writer, "writer"))
@@ -221,10 +230,12 @@ def run(query: str) -> str:
     print(f"\n[Supervisor Graph] Task: {query}")
     print("=" * 60)
 
-    result = graph.invoke({"messages": [HumanMessage(content=query)]})
+    result = graph.invoke({
+        "messages": [HumanMessage(content=query)],
+        "next_worker": "",
+    })
 
-    final_message = result["messages"][-1].content
-    return final_message
+    return result["messages"][-1].content
 
 
 if __name__ == "__main__":
